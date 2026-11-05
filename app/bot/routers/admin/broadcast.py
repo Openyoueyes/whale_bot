@@ -351,8 +351,17 @@ async def handle_broadcast_message(message: Message, state: FSMContext):
     await message.answer(f"Запускаю рассылку. Получателей: {len(recipients)}.")
 
     # ✅ сохраняем форматирование (HTML) для текста или caption
-    tg_html_body = message.html_text or message.html_caption
-    tg_html_kind = "text" if message.text else ("caption" if message.caption else None)
+    # В aiogram 3 свойства html_caption НЕТ: html_text сам покрывает и текст,
+    # и подпись к медиа. Для медиа без подписи (голосовое, кружок, стикер)
+    # он возвращает пустую строку — подставлять {name} там некуда.
+    if message.text:
+        tg_html_kind = "text"
+    elif message.caption:
+        tg_html_kind = "caption"
+    else:
+        tg_html_kind = None
+
+    tg_html_body = message.html_text if tg_html_kind else None
 
     # ✅ если режим keep, и в исходном сообщении были кнопки — сохраним их при персонализации
     original_reply_markup = message.reply_markup
