@@ -14,6 +14,7 @@ from __future__ import annotations
 
 # --- Короткие STATUS_ID (без префикса категории) ---
 
+STATUS_DUPLICATE = "UC_L1OJY6"  # дубль
 STATUS_INCOMING = "NEW"           # входящая заявка (клиент нажал /start)
 STATUS_AFTER_FIRST_PING = "UC_F3ZLGB"  # отправлено авто-сообщение #1, ждём ответ
 STATUS_UNAVAILABLE = "UC_6OBDV3"  # бот заблокирован / чат недоступен

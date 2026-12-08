@@ -318,8 +318,7 @@ async def _find_enabled_trigger(message: Message):
     ~F.text.startswith("/"),
     # НЕ пункты главного меню
     ~F.text.in_(MAIN_MENU_TEXTS),
-    # НЕ перехватывать контакты/тест-флоу
-    ~F.contact,
+    flags={"preserve_incoming": True},
 )
 async def any_client_message(message: Message, bitrix_deal: dict | None = None):
     """

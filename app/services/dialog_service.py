@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import logging
+from html import escape
 from typing import Any, Dict, Optional
 
 from aiogram import Bot
-from aiogram.types import Message
+from aiogram.types import Message, ReplyParameters
 
 from app.bot.keyboards.dialog import reply_to_client_kb
 from app.config import ADMIN_IDS, GROUP_CHAT_MESSAGES_BOT_ID
 from app.services.bitrix_presenter import DealCard, build_deal_card, comment_safe, load_deal_card
-from app.services.message_formatters import format_message_for_bitrix
+from app.services.message_formatters import describe_message, format_message_for_bitrix
 
 logger = logging.getLogger(__name__)
 
@@ -52,12 +53,12 @@ async def process_client_message(
         "----------------------------------------\n"
         f"{card.link_text}\n"
         "----------------------------------------\n"
-        f"Тег: {card.tag_text}\n"
-        f"Ответственный: {card.responsible}\n"
+        f"Тег: {escape(card.tag_text or 'нет')}\n"
+        f"Ответственный: {escape(card.responsible)}\n"
         f"TG ID: <code>{tg_id}</code>\n"
-        f"Username: @{from_user.username or 'нет'}\n"
-        f"Имя: {from_user.full_name}\n"
-        "👇"
+        f"Username: @{escape(from_user.username or 'нет')}\n"
+        f"Имя: {escape(from_user.full_name)}\n\n"
+        f"{escape(describe_message(message)[:1400])}"
     )
 
     kb = reply_to_client_kb(tg_id, card.deal_id)
@@ -69,20 +70,40 @@ async def process_client_message(
 
     for chat_id, with_kb in targets:
         try:
-            await bot.send_message(
+            notification = await bot.send_message(
                 chat_id,
                 admin_card,
                 reply_markup=kb if with_kb else None,
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+        except Exception as error:
+            logger.warning("Ошибка отправки карточки в чат %s: %s", chat_id, type(error).__name__)
+            notification = None
+
+        if message.text and notification and len(describe_message(message)) <= 1400:
+            continue
+        reply = ReplyParameters(message_id=notification.message_id, allow_sending_without_reply=True) if notification else None
+        try:
             await bot.copy_message(
                 chat_id=chat_id,
                 from_chat_id=message.chat.id,
                 message_id=message.message_id,
+                reply_parameters=reply,
             )
-        except Exception:
-            logger.warning("Не удалось переслать сообщение клиента в чат %s", chat_id)
+        except Exception as error:
+            logger.warning(
+                "Ошибка копирования входящего deal_id=%s tg_id=%s message_id=%s type=%s: %s",
+                card.deal_id, tg_id, message.message_id, message.content_type.value, type(error).__name__,
+            )
+            if notification:
+                try:
+                    await bot.send_message(
+                        chat_id, "Telegram не позволил приложить оригинал сообщения.",
+                        reply_parameters=reply,
+                    )
+                except Exception:
+                    logger.warning("Ошибка отправки статуса копирования в чат %s", chat_id)
 
     try:
         await message.answer("Сообщение передано, ожидайте ответ менеджера.")

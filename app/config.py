@@ -42,6 +42,8 @@ BITRIX_TIMEOUT_SECONDS: float = env.float("BITRIX_TIMEOUT_SECONDS", 20.0)
 BITRIX_VERIFY_SSL: bool = env.bool("BITRIX_VERIFY_SSL", True)
 
 # --- Рассылка ---
+BROADCAST_MANAGER_MAP = env.dict("BROADCAST_MANAGER_MAP", subcast_keys=int, subcast_values=int, default={})
+BROADCAST_ADMIN_IDS = env.list("BROADCAST_ADMIN_IDS", subcast=int, default=[])
 # Пауза между получателями: защита от 429 со стороны Telegram.
 BROADCAST_DELAY_SECONDS: float = env.float("BROADCAST_DELAY_SECONDS", 0.05)
 

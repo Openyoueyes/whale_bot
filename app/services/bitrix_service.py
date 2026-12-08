@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from aiogram import Bot
+from sqlalchemy.dialects.postgresql import insert
 
 from app.config import ADMIN_IDS, BITRIX_FIELD_TG_USERNAME_LEAD
+from app.db.models import BitrixLeadAttempt
+from app.db.session import async_session_maker
 from app.integrations.bitrix.client import BitrixClient
 from app.services.bitrix_presenter import build_deal_card
+from app.services.bitrix_stages import STATUS_DUPLICATE, status_from_stage_id
 from app.services.locks import client_lock
 from app.services.notify_service import notify_leads_group
 
@@ -35,12 +39,26 @@ def _pick_primary_lead(leads: List[Dict[str, Any]]) -> Dict[str, Any]:
     return sorted(leads, key=lambda x: int(x["ID"]))[0]
 
 
-async def _safe_list_leads(tg_user_id: int) -> List[Dict[str, Any]]:
+async def _safe_list_leads(tg_user_id: int) -> List[Dict[str, Any]] | None:
     try:
         return await bitrix_client.list_leads_by_telegram_id(telegram_id=tg_user_id)
     except Exception:
         logger.warning("Не удалось получить лиды по tg_id=%s", tg_user_id)
-        return []
+        return None
+
+
+async def _reserve_lead_attempt(tg_id: int) -> bool:
+    now = datetime.now(timezone.utc)
+    statement = insert(BitrixLeadAttempt).values(tg_id=tg_id, attempted_at=now)
+    statement = statement.on_conflict_do_update(
+        index_elements=[BitrixLeadAttempt.tg_id],
+        set_={"attempted_at": now},
+        where=BitrixLeadAttempt.attempted_at <= now - timedelta(minutes=10),
+    ).returning(BitrixLeadAttempt.tg_id)
+    async with async_session_maker() as session:
+        claimed = await session.scalar(statement)
+        await session.commit()
+        return claimed is not None
 
 
 async def sync_user_with_bitrix_on_start(
@@ -96,32 +114,34 @@ async def sync_user_with_bitrix_locked(
         return None, None
 
     existing_leads = await _safe_list_leads(tg_user_id)
+    if existing_leads is None:
+        return None, None
 
-    if not existing_leads:
-        return await _create_lead_flow(
-            bot=bot,
-            tg_user_id=tg_user_id,
-            user_info=user_info,
-            tag_value=tag_value,
-            is_first_visit=is_first_visit,
-            silent=silent,
-            origin=origin,
-        )
-
-    # --- Лид уже есть ---
-    lead_id = int(_pick_primary_lead(existing_leads)["ID"])
-
-    await _refresh_lead_username(existing_leads, user_info.get("username"))
-
-    deal_id: Optional[str] = None
     try:
-        deals = await bitrix_client.list_deals_by_lead_id(lead_id)
-        if deals:
-            deal_id = str(deals[0]["ID"])
-    except Exception:
-        logger.warning("Не удалось получить сделки лида %s", lead_id)
+        if existing_leads:
+            await _refresh_lead_username(existing_leads, user_info.get("username"))
+        deal = await bitrix_client.find_deal_for_telegram_user(tg_user_id)
+        if deal:
+            return int(deal.get("LEAD_ID") or 0) or None, str(deal["ID"])
+        if existing_leads:
+            lead_id = int(_pick_primary_lead(existing_leads)["ID"])
+            deals = await bitrix_client.list_deals_by_lead_id(lead_id)
+            active_deal = next((
+                item for item in deals
+                if status_from_stage_id(item.get("STAGE_ID")) != STATUS_DUPLICATE
+            ), None)
+            return lead_id, str(active_deal["ID"]) if active_deal else None
+        if not await _reserve_lead_attempt(tg_user_id):
+            logger.info("Повторное создание лида отложено tg_id=%s", tg_user_id)
+            return None, None
+    except Exception as error:
+        logger.warning("Не удалось проверить CRM перед созданием лида tg_id=%s: %s", tg_user_id, type(error).__name__)
+        return None, None
 
-    return lead_id, deal_id
+    return await _create_lead_flow(
+        bot=bot, tg_user_id=tg_user_id, user_info=user_info, tag_value=tag_value,
+        is_first_visit=is_first_visit, silent=silent, origin=origin,
+    )
 
 
 async def _create_lead_flow(
@@ -136,18 +156,16 @@ async def _create_lead_flow(
 ) -> Tuple[Optional[int], Optional[str]]:
     origin_text = _origin_label(origin)
 
+    lead_id = None
     try:
         lead_resp = await bitrix_client.create_lead(user_info, tag_value, origin=origin)
-    except Exception:
-        logger.exception("Не удалось создать лид для tg_id=%s", tg_user_id)
-        return None, None
+        if lead_resp.get("result"):
+            lead_id = int(lead_resp["result"])
+    except Exception as error:
+        logger.warning("Не получено подтверждение создания лида tg_id=%s: %s", tg_user_id, type(error).__name__)
 
-    lead_id_raw = lead_resp.get("result")
-    lead_id: Optional[int] = int(lead_id_raw) if lead_id_raw is not None else None
-
-    # Лид могли завести параллельно (робот CRM, менеджер вручную) — перепроверяем.
-    leads_after_create = await _safe_list_leads(tg_user_id)
-    if leads_after_create:
+    leads_after_create = await _safe_list_leads(tg_user_id) or []
+    if lead_id is None and leads_after_create:
         lead_id = int(_pick_primary_lead(leads_after_create)["ID"])
 
     if lead_id is None:
@@ -242,8 +260,12 @@ async def _fill_deal_fields_and_get_link(
         except Exception:
             deals = []
 
-        if deals:
-            deal_id = str(deals[0]["ID"])
+        deal = next((
+            item for item in deals
+            if status_from_stage_id(item.get("STAGE_ID")) != STATUS_DUPLICATE
+        ), None)
+        if deal:
+            deal_id = str(deal["ID"])
             try:
                 await bitrix_client.update_deal_fields_from_user(deal_id, user_info, tag_value)
             except Exception:

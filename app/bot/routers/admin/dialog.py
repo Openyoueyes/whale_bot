@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
-
 from aiogram import Router, F
-from aiogram.enums import ParseMode
 from aiogram.filters import Command, StateFilter
 from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.state import StatesGroup, State
@@ -13,7 +10,11 @@ from aiogram.fsm.context import FSMContext
 
 from app.bot.filters.admin import AdminFilter
 from app.bot.keyboards.common import cancel_inline_kb
+from app.config import BITRIX_FIELD_TG_ID_DEAL
 from app.integrations.bitrix.client import BitrixClient
+from app.services.bitrix_presenter import comment_safe
+from app.services.bitrix_stages import STATUS_DUPLICATE, status_from_stage_id
+from app.services.message_formatters import format_message_for_bitrix
 
 router = Router(name="admin-dialog")
 
@@ -31,130 +32,67 @@ class AdminDialogStates(StatesGroup):
     direct_send_waiting_content = State()  # одно состояние для любого типа
 
 
-def _extract_text_or_caption(message: Message) -> str:
-    """
-    Возвращает текст (для text) или caption (для медиа), иначе пустую строку.
-    """
-    if message.text:
-        return message.text
-    if message.caption:
-        return message.caption
-    return ""
+def _prefix_entities(entities):
+    offset = len(MANAGER_PREFIX.encode("utf-16-le")) // 2
+    return [entity.model_copy(update={"offset": entity.offset + offset}) for entity in entities or ()]
 
 
-def _has_caption_capability(message: Message) -> bool:
-    """
-    Условно: есть ли у сообщения caption-поле (photo/video/document/animation/audio)
-    Технически caption может быть у многих типов, но на практике:
-    - voice/video_note/sticker не имеют caption.
-    """
-    return bool(message.photo or message.video or message.document or message.animation or message.audio)
-
-
-async def _send_with_manager_prefix(
-        *,
-        bot,
-        admin_message: Message,
-        target_chat_id: int,
-) -> Tuple[bool, str]:
-    prefix = MANAGER_PREFIX
-    body = _extract_text_or_caption(admin_message)
-
-    # 1) Текст
-    if admin_message.text:
-        outgoing_text = f"{prefix}{body}"
-        await bot.send_message(
-            chat_id=target_chat_id,
-            text=outgoing_text,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
+async def _deliver_manager_message(message: Message, tg_id: int) -> int:
+    if message.text and len(MANAGER_PREFIX + message.text) <= 4096:
+        sent = await message.bot.send_message(
+            tg_id, MANAGER_PREFIX + message.text, parse_mode=None,
+            entities=_prefix_entities(message.entities),
         )
-        return True, outgoing_text
+        return sent.message_id
 
-    # 2) Медиа с caption-возможностью: отправляем ОДНИМ сообщением (file_id + новый caption)
-    if _has_caption_capability(admin_message):
-        caption = body or "(медиа)"
-        new_caption = f"{prefix}{caption}"
+    kwargs = {}
+    if message.content_type.value in {"photo", "video", "document", "animation", "audio", "voice"}:
+        caption = MANAGER_PREFIX + (message.caption or "")
+        if len(caption) <= 1024:
+            kwargs.update(caption=caption, caption_entities=_prefix_entities(message.caption_entities), parse_mode=None)
 
-        # PHOTO (берём самый большой размер)
-        if admin_message.photo:
-            file_id = admin_message.photo[-1].file_id
-            await bot.send_photo(
-                chat_id=target_chat_id,
-                photo=file_id,
-                caption=new_caption,
-                parse_mode=ParseMode.HTML,
-            )
-            return True, new_caption
-
-        # VIDEO
-        if admin_message.video:
-            await bot.send_video(
-                chat_id=target_chat_id,
-                video=admin_message.video.file_id,
-                caption=new_caption,
-                parse_mode=ParseMode.HTML,
-            )
-            return True, new_caption
-
-        # DOCUMENT
-        if admin_message.document:
-            await bot.send_document(
-                chat_id=target_chat_id,
-                document=admin_message.document.file_id,
-                caption=new_caption,
-                parse_mode=ParseMode.HTML,
-            )
-            return True, new_caption
-
-        # ANIMATION (gif)
-        if admin_message.animation:
-            await bot.send_animation(
-                chat_id=target_chat_id,
-                animation=admin_message.animation.file_id,
-                caption=new_caption,
-                parse_mode=ParseMode.HTML,
-            )
-            return True, new_caption
-
-        # AUDIO (музыка/аудиофайл)
-        if admin_message.audio:
-            await bot.send_audio(
-                chat_id=target_chat_id,
-                audio=admin_message.audio.file_id,
-                caption=new_caption,
-                parse_mode=ParseMode.HTML,
-            )
-            return True, new_caption
-
-        # если внезапно не попали ни в один тип — fallback
-        await bot.send_message(
-            chat_id=target_chat_id,
-            text=new_caption,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-        await bot.copy_message(
-            chat_id=target_chat_id,
-            from_chat_id=admin_message.chat.id,
-            message_id=admin_message.message_id,
-        )
-        return True, new_caption
-
-    # 3) Медиа БЕЗ caption (voice/video_note/sticker/etc) — тут 2 сообщения норм
-    meta_text = f"{prefix}{body}" if body else f"{prefix}(медиа)"
-    await bot.send_message(
-        chat_id=target_chat_id,
-        text=meta_text,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
+    sent = await message.bot.copy_message(
+        chat_id=tg_id, from_chat_id=message.chat.id, message_id=message.message_id,
+        **kwargs,
     )
-    await bot.copy_message(
-        chat_id=target_chat_id,
-        from_chat_id=admin_message.chat.id,
-        message_id=admin_message.message_id,
+    return sent.message_id
+
+
+async def _send_manager_reply(
+    message: Message, state: FSMContext, tg_id: int, title: str, preferred_deal: str | None = None,
+) -> None:
+    await state.clear()
+    try:
+        sent_id = await _deliver_manager_message(message, tg_id)
+    except Exception:
+        await message.answer("Telegram не подтвердил отправку. Проверьте диалог перед повтором.")
+        return
+
+    deal = None
+    if preferred_deal:
+        try:
+            candidate = await bitrix_client.get_deal(preferred_deal)
+            if (
+                str(candidate.get(BITRIX_FIELD_TG_ID_DEAL)) == str(tg_id)
+                and status_from_stage_id(candidate.get("STAGE_ID")) != STATUS_DUPLICATE
+            ):
+                deal = candidate
+        except Exception:
+            pass
+    if not deal:
+        try:
+            deal = await bitrix_client.find_deal_for_telegram_user(tg_id)
+        except Exception:
+            pass
+
+    recorded = deal and await comment_safe(
+        str(deal["ID"]),
+        f"{title}\nTelegram message ID: {sent_id}\n\n{format_message_for_bitrix(message)}",
     )
-    return True, meta_text
+    await message.answer(
+        "Telegram принял сообщение. Запись в Bitrix24 сохранена."
+        if recorded else "Telegram принял сообщение. Запись в Bitrix24 не сохранилась."
+    )
 
 
 # ---------- ОТВЕТ ПО КНОПКЕ "Ответить клиенту" ----------
@@ -179,10 +117,8 @@ async def start_reply_to_client(callback: CallbackQuery, state: FSMContext):
         await callback.message.answer("Некорректный Telegram ID клиента.")
         return
 
-    deal_id: Optional[str] = None if deal_part == "no_deal" else deal_part
-
     await state.set_state(AdminDialogStates.replying_to_client)
-    await state.update_data(reply_tg_id=tg_id, reply_deal_id=deal_id)
+    await state.update_data(reply_tg_id=tg_id, reply_deal_id=deal_part if deal_part.isdigit() else None)
 
     await callback.message.answer(
         f"Ответ клиенту (TG ID: {tg_id}).\n"
@@ -200,37 +136,9 @@ async def send_reply_to_client(message: Message, state: FSMContext):
         await state.clear()
         return
 
-    tg_id: int = data["reply_tg_id"]
-    deal_id: Optional[str] = data.get("reply_deal_id")
-
-    # Отправляем клиенту с префиксом + универсальной поддержкой типов
-    try:
-        ok, log_text = await _send_with_manager_prefix(
-            bot=message.bot,
-            admin_message=message,
-            target_chat_id=tg_id,
-        )
-    except Exception:
-        await message.answer("Не удалось отправить сообщение клиенту (возможно, бот заблокирован).")
-        await state.clear()
-        return
-
-    # Лог в Bitrix
-    if deal_id and ok:
-        # логируем более информативно:
-        # - если текст -> сам текст с префиксом
-        # - если медиа -> meta_text (префикс + caption/медиа)
-        comment = (
-            "Ответ менеджера из Telegram бота:\n\n"
-            f"{log_text}"
-        )
-        try:
-            await bitrix_client.add_deal_timeline_comment(deal_id, comment)
-        except Exception:
-            pass
-
-    await message.answer("Ответ отправлен клиенту.")
-    await state.clear()
+    await _send_manager_reply(
+        message, state, data["reply_tg_id"], "Ответ менеджера из Telegram бота", data.get("reply_deal_id"),
+    )
 
 
 # ---------- /send_to: ОТПРАВИТЬ ПО TG ID (любой тип) ----------
@@ -275,35 +183,6 @@ async def send_direct_to_client(message: Message, state: FSMContext):
         await state.clear()
         return
 
-    # 1) Отправляем клиенту с префиксом (любой тип)
-    try:
-        ok, log_text = await _send_with_manager_prefix(
-            bot=message.bot,
-            admin_message=message,
-            target_chat_id=int(tg_id),
-        )
-    except Exception:
-        await message.answer("Не удалось отправить сообщение клиенту (возможно, бот заблокирован).")
-        await state.clear()
-        return
-
-    # 2) Логируем в Bitrix (если найдется сделка)
-    try:
-        deal = await bitrix_client.find_deal_for_telegram_user(int(tg_id))
-    except Exception:
-        deal = None
-
-    if deal and ok:
-        deal_id = deal["ID"]
-        comment = (
-            "Исходящее сообщение менеджера из Telegram бота "
-            "(по команде /send_to):\n\n"
-            f"{log_text}"
-        )
-        try:
-            await bitrix_client.add_deal_timeline_comment(deal_id, comment)
-        except Exception:
-            pass
-
-    await message.answer("Сообщение отправлено клиенту.")
-    await state.clear()
+    await _send_manager_reply(
+        message, state, int(tg_id), "Исходящее сообщение менеджера из Telegram бота (/send_to)",
+    )

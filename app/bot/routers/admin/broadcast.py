@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from typing import Optional
+from collections import Counter
+import logging
+from secrets import token_urlsafe
 
 from aiogram import Router, F
 from aiogram.filters import Command
+from aiogram.filters.command import CommandObject
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -14,20 +17,41 @@ from aiogram.fsm.state import StatesGroup, State
 from aiogram.fsm.context import FSMContext
 
 from app.bot.keyboards.common import cancel_inline_kb
+from app.config import BROADCAST_ADMIN_IDS, BROADCAST_MANAGER_MAP
 from app.integrations.bitrix.client import BitrixClient
+from app.services.broadcast_history import create_broadcast_run, read_broadcast_run
+from app.services.locks import client_lock
 from app.services.broadcast_service import (
     BroadcastScope,
     collect_recipients,
+    deliver_broadcast_message,
+    is_broadcast_message_supported,
     send_message_broadcast,
 )
 from app.bot.filters.admin import AdminFilter
-from app.services.message_formatters import format_message_for_bitrix
+from app.services.message_formatters import format_message_for_bitrix, message_type_label
 
 router = Router(name="admin-broadcast")
-router.message.filter(AdminFilter())
-router.callback_query.filter(AdminFilter())
+router.message.filter(AdminFilter(), F.chat.type == "private")
+router.callback_query.filter(AdminFilter(), F.message.chat.type == "private")
 
 bitrix_client = BitrixClient()
+logger = logging.getLogger(__name__)
+_active_recipients: dict[int, set[int]] = {}
+_active_run_ids: set[int] = set()
+
+
+def _has_broadcast_access(admin_id: int) -> bool:
+    return admin_id in BROADCAST_ADMIN_IDS or admin_id in BROADCAST_MANAGER_MAP
+
+
+async def _collect_for_admin(admin_id: int, data: dict):
+    return await collect_recipients(
+        BroadcastScope(data["scope"]),
+        category_id=data.get("category_id"),
+        stage_id=data.get("stage_id"),
+        assigned_by_id=None if admin_id in BROADCAST_ADMIN_IDS else BROADCAST_MANAGER_MAP[admin_id],
+    )
 
 
 class BroadcastStates(StatesGroup):
@@ -37,12 +61,13 @@ class BroadcastStates(StatesGroup):
 
     choosing_button_mode = State()
     entering_message = State()
+    confirming = State()
 
 
-def _scope_kb() -> InlineKeyboardMarkup:
+def _scope_kb(admin_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Все воронки и стадии", callback_data="broadcast_scope:all")],
+            [InlineKeyboardButton(text="Все сделки" if admin_id in BROADCAST_ADMIN_IDS else "Все мои сделки", callback_data="broadcast_scope:all")],
             [InlineKeyboardButton(text="🧭 По воронке", callback_data="broadcast_scope:pipeline")],
             [InlineKeyboardButton(text="🎯 По стадии", callback_data="broadcast_scope:stage")],
         ]
@@ -74,17 +99,26 @@ async def _ask_button_mode(message_or_callback_message: Message, state: FSMConte
 
 @router.message(Command("broadcast"))
 async def cmd_broadcast_start(message: Message, state: FSMContext):
+    admin_id = message.from_user.id
+    if not _has_broadcast_access(admin_id):
+        await message.answer("Для этого аккаунта не настроено право рассылки. Нужна привязка к ответственному в Bitrix24.")
+        return
+    if admin_id in _active_recipients:
+        await message.answer("Рассылка уже выполняется. Результат можно посмотреть через /broadcast_status.")
+        return
     await state.clear()
     await state.set_state(BroadcastStates.choosing_scope)
 
     await message.answer(
-        "Выберите охват рассылки.\n\n"
+        ("Выберите охват рассылки по всем сделкам.\n\n" if admin_id in BROADCAST_ADMIN_IDS else
+         "Рассылка доступна по сделкам, где вы ответственный в Bitrix24. Выберите охват.\n\n")
+        +
         "Отмена — кнопкой ниже.",
         reply_markup=cancel_inline_kb(),
     )
     await message.answer(
         "Кликните на нужный вариант:",
-        reply_markup=_scope_kb(),
+        reply_markup=_scope_kb(admin_id),
     )
 
 
@@ -321,78 +355,193 @@ async def choose_button_mode(callback: CallbackQuery, state: FSMContext):
     )
 
 
+def _confirm_keyboard(nonce: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Подтвердить отправку", callback_data=f"broadcast_confirm:{nonce}")],
+        [InlineKeyboardButton(text="Отмена", callback_data="fsm:cancel")],
+    ])
+
+
 @router.message(BroadcastStates.entering_message)
 async def handle_broadcast_message(message: Message, state: FSMContext):
-    data = await state.get_data()
+    admin_id = message.from_user.id
+    async with client_lock(admin_id):
+        if await state.get_state() != BroadcastStates.entering_message.state:
+            return
+        if not _has_broadcast_access(admin_id):
+            await state.clear()
+            return
+        if not is_broadcast_message_supported(message):
+            await message.answer("Отправьте одно сообщение с текстом или отдельное медиа. Альбомы и служебные сообщения не принимаются.")
+            return
 
-    scope_raw = data.get("scope")
-    try:
-        scope = BroadcastScope(scope_raw)
-    except Exception:
-        await state.clear()
-        await message.answer("Состояние рассылки повреждено. Запустите заново: /broadcast")
-        return
+        data = await state.get_data()
+        try:
+            recipients = await _collect_for_admin(admin_id, data)
+        except Exception as error:
+            logger.warning("Ошибка предпросмотра рассылки: %s", type(error).__name__)
+            await message.answer("Не удалось получить получателей из Bitrix24. Отправьте исходник ещё раз позже.")
+            return
+        if not recipients:
+            await message.answer("В выбранном охвате нет получателей.")
+            return
 
-    category_id: Optional[int] = data.get("category_id")
-    stage_id: Optional[str] = data.get("stage_id")
+        mode = data.get("quiz_button_mode")
+        try:
+            await deliver_broadcast_message(message.bot, admin_id, message, mode, name="трейдер")
+        except Exception as error:
+            logger.warning("Не удалось отправить предпросмотр: %s", type(error).__name__)
+            await message.answer("Telegram отклонил предпросмотр. Отправьте другой исходник.")
+            return
 
-    quiz_button_mode = data.get("quiz_button_mode")  # None | "add" | "remove"
-
-    try:
-        recipients = await collect_recipients(scope, category_id=category_id, stage_id=stage_id)
-    except Exception:
-        recipients = {}
-
-    if not recipients:
-        await state.clear()
-        await message.answer("Получателей не найдено — рассылка не выполнена.")
-        return
-
-    await message.answer(f"Запускаю рассылку. Получателей: {len(recipients)}.")
-
-    # ✅ сохраняем форматирование (HTML) для текста или caption
-    # В aiogram 3 свойства html_caption НЕТ: html_text сам покрывает и текст,
-    # и подпись к медиа. Для медиа без подписи (голосовое, кружок, стикер)
-    # он возвращает пустую строку — подставлять {name} там некуда.
-    if message.text:
-        tg_html_kind = "text"
-    elif message.caption:
-        tg_html_kind = "caption"
-    else:
-        tg_html_kind = None
-
-    tg_html_body = message.html_text if tg_html_kind else None
-
-    # ✅ если режим keep, и в исходном сообщении были кнопки — сохраним их при персонализации
-    original_reply_markup = message.reply_markup
-
-    try:
-        bitrix_body = format_message_for_bitrix(message)
-
-        stats = await send_message_broadcast(
-            bot=message.bot,
-            recipients=recipients,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id,
-
-            quiz_button_mode=quiz_button_mode,
-            quiz_button_text=data.get("quiz_button_text") or "🎯 Пройти тест",
-
-            bitrix_message_body=bitrix_body,
-
-            # ✅ НОВОЕ: персонализация {name} без потери форматирования
-            tg_html_body=tg_html_body,
-            tg_html_kind=tg_html_kind,
-            original_reply_markup=original_reply_markup,
+        nonce = token_urlsafe(8)
+        await state.update_data(
+            draft=message.model_dump(mode="json", exclude_none=True),
+            nonce=nonce,
+            preview_count=len(recipients),
         )
-    except Exception:
-        await state.clear()
-        await message.answer("Ошибка при отправке рассылки. Попробуйте позже.")
+        await state.set_state(BroadcastStates.confirming)
+        audience = "Все ответственные" if admin_id in BROADCAST_ADMIN_IDS else "Только ваши сделки"
+        category = data.get("category_id")
+        stage = data.get("stage_id")
+        scope = f"Воронка {category}" if category is not None else "Все воронки"
+        if stage:
+            scope += f" · стадия {stage}"
+        text_status = "Без текста или подписи" if not (message.text or message.caption) else "Текст или подпись присутствует"
+        await message.answer(
+            f"Выше предпросмотр рассылки.\n{audience} · {scope}\n"
+            f"Получателей: {len(recipients)}. {message_type_label(message)}. {text_status}.",
+            parse_mode=None, reply_markup=_confirm_keyboard(nonce),
+        )
+
+
+@router.callback_query(BroadcastStates.confirming, F.data.startswith("broadcast_confirm:"))
+async def confirm_broadcast(callback: CallbackQuery, state: FSMContext):
+    admin_id = callback.from_user.id
+    async with client_lock(admin_id):
+        data = await state.get_data()
+        if not _has_broadcast_access(admin_id) or callback.data != f"broadcast_confirm:{data.get('nonce')}":
+            await callback.answer("Этот предпросмотр уже неактуален.", show_alert=True)
+            return
+        if admin_id in _active_recipients:
+            await callback.answer("У вас уже выполняется рассылка.", show_alert=True)
+            return
+        _active_recipients[admin_id] = set()
+    run_id = None
+    try:
+        await callback.answer()
+        recipients = await _collect_for_admin(admin_id, data)
+        if not recipients:
+            await callback.message.answer("Получателей больше нет. Запустите /broadcast заново.")
+            await state.clear()
+            return
+        if len(recipients) != data["preview_count"]:
+            nonce = token_urlsafe(8)
+            await state.update_data(nonce=nonce, preview_count=len(recipients))
+            await callback.message.answer(
+                f"Число получателей изменилось: {len(recipients)}. Подтвердите обновлённый охват.",
+                reply_markup=_confirm_keyboard(nonce),
+            )
+            return
+        if any(recipients.keys() & ids for actor, ids in _active_recipients.items() if actor != admin_id):
+            await callback.message.answer("Часть получателей уже в другой активной рассылке. Подтвердите отправку после её завершения.")
+            return
+        _active_recipients[admin_id] = set(recipients)
+
+        # Пользователь мог отменить предпросмотр, пока Bitrix возвращал список.
+        async with client_lock(admin_id):
+            if await state.get_state() != BroadcastStates.confirming.state or (await state.get_data()).get("nonce") != data["nonce"]:
+                return
+            source = Message.model_validate(data["draft"], context={"bot": callback.bot})
+            body = format_message_for_bitrix(source, limit=None)
+            run_id = await create_broadcast_run(admin_id, source, body, recipients)
+            await state.clear()
+        if run_id is None:
+            await callback.message.answer("Этот исходник уже запускался. Результат доступен через /broadcast_status.")
+            return
+
+        _active_run_ids.add(run_id)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+            await callback.message.answer(f"Рассылка №{run_id} запущена для {len(recipients)} получателей.")
+        except Exception:
+            logger.warning("Не удалось подтвердить запуск менеджеру для рассылки %s", run_id)
+        await send_message_broadcast(
+            callback.bot, recipients, run_id=run_id, source=source,
+            body=body, quiz_button_mode=data.get("quiz_button_mode"),
+        )
+        await _show_status(callback.message, admin_id, run_id)
+    except Exception as error:
+        logger.warning("Ошибка рассылки %s: %s", run_id, type(error).__name__)
+        if run_id is None:
+            await callback.message.answer("Не удалось запустить рассылку. Повторите подтверждение позже.")
+        else:
+            await callback.message.answer(
+                f"Рассылка №{run_id} прервалась. Проверьте /broadcast_status {run_id} перед повтором."
+            )
+    finally:
+        _active_recipients.pop(admin_id, None)
+        _active_run_ids.discard(run_id)
+
+
+_DELIVERY_LABELS = {
+    "accepted": "Telegram принял",
+    "failed": "Telegram отклонил",
+    "unknown": "Результат неизвестен",
+    "sending": "Telegram ещё не подтвердил",
+    "pending": "Отправка не началась",
+}
+_CRM_LABELS = {"saved": "Записано", "failed": "Ошибка записи", "pending": "Запись не подтверждена"}
+
+
+async def _show_status(message, admin_id: int, run_id: int | None = None, deal_id: int | None = None):
+    run, rows = await read_broadcast_run(admin_id, run_id)
+    if run is None:
+        await message.answer("Рассылка в вашем журнале не найдена.")
+        return
+    if deal_id is not None:
+        delivery = next((row for row in rows if row.deal_id == deal_id), None)
+        if delivery is None:
+            await message.answer("Этой сделки нет среди получателей рассылки.")
+            return
+        await message.answer(
+            f"Рассылка №{run.id} · сделка №{deal_id}\n"
+            f"Telegram: {_DELIVERY_LABELS[delivery.status]}\n"
+            f"ID сообщения: {delivery.telegram_message_id or '—'}\n"
+            f"Bitrix24: {_CRM_LABELS.get(delivery.crm_status, '—')}\n\n"
+            f"Исходник:\n{run.body[:3500]}",
+            parse_mode=None,
+        )
         return
 
-    await state.clear()
-    await message.answer(
-        "Рассылка завершена.\n"
-        f"Успешно: {stats.get('sent', 0)}\n"
-        f"Ошибок: {stats.get('failed', 0)}"
+    counts = Counter(row.status for row in rows)
+    crm = Counter(row.crm_status for row in rows)
+    state = "Завершена" if run.finished_at else ("Выполняется" if run.id in _active_run_ids else "Прервана")
+    summary = (
+        f"Рассылка №{run.id} · {state}\n"
+        f"Получателей: {len(rows)}\n"
+        f"Telegram принял: {counts['accepted']}\n"
+        f"Telegram отклонил: {counts['failed']}\n"
+        f"Результат неизвестен или ожидается: {counts['unknown'] + counts['sending']}\n"
+        f"Отправка не началась: {counts['pending']}\n"
+        f"Записано в Bitrix24: {crm['saved']}\n"
+        f"Сбой или ожидание записи в Bitrix24: {crm['failed'] + crm['pending']}"
     )
+    issues = [str(row.deal_id) for row in rows if row.status in {"failed", "unknown"} or row.crm_status == "failed"]
+    if issues:
+        summary += f"\nСделки с ошибками: {', '.join(issues[:20])}"
+        if len(issues) > 20:
+            summary += f" и ещё {len(issues) - 20}"
+    await message.answer(
+        summary + f"\n\nДля конкретной сделки: /broadcast_status {run.id} ID_сделки", parse_mode=None,
+    )
+
+
+@router.message(Command("broadcast_status"))
+async def broadcast_status(message: Message, command: CommandObject):
+    args = (command.args or "").split()
+    if len(args) > 2 or any(not item.isascii() or not item.isdecimal() or len(item) > 15 for item in args):
+        await message.answer("Используйте /broadcast_status или /broadcast_status НОМЕР_РАССЫЛКИ ID_СДЕЛКИ.")
+        return
+    ids = list(map(int, args))
+    await _show_status(message, message.from_user.id, *ids)

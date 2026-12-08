@@ -109,11 +109,13 @@ async def load_deal_card(tg_id: int, *, with_responsible: bool = True) -> DealCa
     return await build_deal_card(deal, with_responsible=with_responsible)
 
 
-async def comment_safe(deal_id: Optional[str], comment: str) -> None:
+async def comment_safe(deal_id: Optional[str], comment: str) -> bool:
     """Комментарий в таймлайн, если сделка есть. Ошибки логируем, но не пробрасываем."""
     if not deal_id:
-        return
+        return False
     try:
         await bitrix_client.add_deal_timeline_comment(deal_id, comment)
     except Exception:
         logger.warning("Не удалось записать комментарий в сделку %s", deal_id)
+        return False
+    return True

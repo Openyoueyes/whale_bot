@@ -1,71 +1,82 @@
-# app/services/message_formatters.py
-
-
 from aiogram.types import Message
 
-
-def format_message_for_log(message: Message) -> str:
-    text = message.text or message.caption or ""
-    parts = []
-
-    if text:
-        parts.append(text)
-
-    if message.photo:
-        parts.append(f"[photo] file_id={message.photo[-1].file_id}")
-    if message.video:
-        parts.append(f"[video] file_id={message.video.file_id}")
-    if message.document:
-        parts.append(
-            f"[document] {message.document.file_name or ''} "
-            f"file_id={message.document.file_id}"
-        )
-    if message.voice:
-        parts.append(f"[voice] file_id={message.voice.file_id}")
-    if message.audio:
-        parts.append(f"[audio] file_id={message.audio.file_id}")
-    if message.sticker:
-        parts.append(f"[sticker] file_id={message.sticker.file_id}")
-
-    return "\n".join(parts) or "<без текста>"
-
-
+_TYPE_LABELS = {
+    "text": "Текст",
+    "photo": "Фото",
+    "video": "Видео",
+    "video_note": "Видеокружок",
+    "document": "Документ",
+    "voice": "Голосовое сообщение",
+    "audio": "Аудио",
+    "animation": "GIF",
+    "sticker": "Стикер",
+    "contact": "Контакт",
+    "location": "Геопозиция",
+    "venue": "Место",
+    "poll": "Опрос",
+    "dice": "Игровой эмодзи",
+    "game": "Игра",
+    "story": "История",
+    "paid_media": "Платное медиа",
+    "web_app_data": "Ответ приложения Telegram",
+    "gift": "Подарок",
+}
+_FILE_TYPES = {
+    "video", "video_note", "document", "voice", "audio", "animation", "sticker",
+}
 _BITRIX_COMMENT_MAX = 3500
 
 
+def message_type_label(message: Message) -> str:
+    kind = message.content_type.value
+    if kind == "unknown":
+        extra = message.model_extra or {}
+        # В новых версиях API поле контента может быть ещё неизвестно aiogram.
+        if extra:
+            kind = ", ".join(sorted(extra))
+    return _TYPE_LABELS.get(kind, f"Сообщение Telegram ({kind})")
+
+
+def describe_message(message: Message) -> str:
+    label = message_type_label(message)
+    body = (message.text or message.caption or "").strip()
+    if message.sticker and message.sticker.emoji:
+        label += f" {message.sticker.emoji}"
+    if message.document and message.document.file_name:
+        label += f" · {message.document.file_name}"
+    if message.contact:
+        contact = message.contact
+        label += f" · {contact.first_name} {contact.last_name or ''} · {contact.phone_number}"
+    if message.location:
+        label += f" · {message.location.latitude}, {message.location.longitude}"
+    if message.venue:
+        label += f" · {message.venue.title} · {message.venue.address}"
+    if message.poll:
+        label += f" · {message.poll.question}"
+    if message.dice:
+        label += f" · {message.dice.emoji} {message.dice.value}"
+    if message.game:
+        label += f" · {message.game.title}"
+    return f"{label}\n{body}" if body else label
+
+
 def truncate_for_bitrix(text: str, limit: int = _BITRIX_COMMENT_MAX) -> str:
-    """Комментарий в таймлайн не должен превышать безопасный лимит Bitrix."""
-    t = (text or "").strip()
-    if len(t) <= limit:
-        return t
-    return t[: limit - 50].rstrip() + "\n...\n[обрезано]"
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit - 50].rstrip() + "\n...\n[обрезано]"
 
 
-def format_message_for_bitrix(message: Message) -> str:
-    """
-    Универсально для broadcast/dialog/quiz:
-    - берём html_text/text/caption
-    - дописываем вложения (file_id + имена)
-    """
-    text = message.html_text or message.text or message.caption or ""
-    parts: list[str] = []
-    if text.strip():
-        parts.append(text.strip())
+def format_message_for_bitrix(message: Message, *, limit: int | None = _BITRIX_COMMENT_MAX) -> str:
+    description = describe_message(message)
+    kind = message.content_type.value
+    attachment = message.photo[-1] if message.photo else (
+        getattr(message, kind, None) if kind in _FILE_TYPES else None
+    )
+    if attachment:
+        description += f"\n[{kind}] file_id={attachment.file_id}"
+    return truncate_for_bitrix(description, limit) if limit else description
 
-    if message.photo:
-        parts.append(f"[photo] file_id={message.photo[-1].file_id}")
-    if message.video:
-        parts.append(f"[video] file_id={message.video.file_id}")
-    if message.document:
-        parts.append(f"[document] {message.document.file_name or ''} file_id={message.document.file_id}")
-    if message.voice:
-        parts.append(f"[voice] file_id={message.voice.file_id}")
-    if message.audio:
-        parts.append(f"[audio] file_id={message.audio.file_id}")
-    if message.animation:
-        parts.append(f"[animation] file_id={message.animation.file_id}")
-    if message.sticker:
-        parts.append(f"[sticker] file_id={message.sticker.file_id}")
 
-    out = "\n".join([p for p in parts if p]).strip() or "<без текста>"
-    return truncate_for_bitrix(out)
+def format_message_for_log(message: Message) -> str:
+    return format_message_for_bitrix(message)

@@ -9,7 +9,7 @@ from sqlalchemy import (
     Integer,
     DateTime,
     ForeignKey,
-    UniqueConstraint, BigInteger, Text, Boolean
+    UniqueConstraint, BigInteger, Text, Boolean, func
 )
 from sqlalchemy.orm import (
     Mapped,
@@ -192,3 +192,37 @@ class CurrentManager(Base):
         onupdate=datetime.utcnow,
         nullable=False,
     )
+
+
+class BitrixLeadAttempt(Base):
+    __tablename__ = "bitrix_lead_attempt"
+
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    attempted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BroadcastRun(Base):
+    __tablename__ = "broadcast_run"
+    __table_args__ = (
+        UniqueConstraint("source_chat_id", "source_message_id", name="uq_broadcast_run_source"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    admin_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    source_chat_id: Mapped[int] = mapped_column(BigInteger)
+    source_message_id: Mapped[int] = mapped_column(BigInteger)
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BroadcastDelivery(Base):
+    __tablename__ = "broadcast_delivery"
+
+    run_id: Mapped[int] = mapped_column(ForeignKey("broadcast_run.id", ondelete="CASCADE"), primary_key=True)
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    deal_id: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(16))
+    telegram_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    crm_status: Mapped[str | None] = mapped_column(String(16))
+    failure: Mapped[str | None] = mapped_column(String(100))

@@ -25,6 +25,8 @@ from app.config import (
     BITRIX_FIELD_PHONE_DEAL,
 )
 
+from app.services.bitrix_stages import STATUS_DUPLICATE, status_from_stage_id
+
 logger = logging.getLogger(__name__)
 
 # Ошибки Bitrix, на которых имеет смысл повторить запрос.
@@ -39,6 +41,7 @@ DEAL_SELECT_FIELDS: List[str] = [
     "CATEGORY_ID",
     "ASSIGNED_BY_ID",
     "CONTACT_ID",
+    "LEAD_ID",
     BITRIX_FIELD_TG_ID_DEAL,
     BITRIX_FIELD_TG_USERNAME_DEAL,
     BITRIX_FIELD_TG_LINK_DEAL,
@@ -211,7 +214,7 @@ class BitrixClient:
             "params": {"REGISTER_SONET_EVENT": "Y"},
         }
 
-        data = await self._post("crm.lead.add", payload)
+        data = await self._post("crm.lead.add", payload, retries=0)
         return data  # data["result"] = ID лида
 
     async def update_lead_username(self, lead_id: str | int, username: str) -> None:
@@ -246,7 +249,7 @@ class BitrixClient:
         """Ищем сделки, связанные с лидом, по стандартному полю LEAD_ID."""
         payload = {
             "filter": {"LEAD_ID": int(lead_id)},
-            "select": ["ID", "TITLE", "LEAD_ID"],
+            "select": DEAL_SELECT_FIELDS,
         }
         data = await self._post("crm.deal.list", payload)
         return data.get("result", [])
@@ -283,6 +286,8 @@ class BitrixClient:
         self,
         category_id: int | None = None,
         stage_id: str | None = None,
+        *,
+        assigned_by_id: int | None = None,
     ) -> List[Dict[str, Any]]:
         """
         Сделки для рассылки/воркеров: опционально по воронке и стадии.
@@ -294,6 +299,8 @@ class BitrixClient:
             filter_["CATEGORY_ID"] = int(category_id)
         if stage_id is not None:
             filter_["STAGE_ID"] = stage_id
+        if assigned_by_id is not None:
+            filter_["ASSIGNED_BY_ID"] = assigned_by_id
 
         deals: List[Dict[str, Any]] = []
         start: int | None = 0
@@ -322,13 +329,18 @@ class BitrixClient:
         crm.deal.get для карточки менеджера не нужен.
         """
         payload = {
-            "filter": {BITRIX_FIELD_TG_ID_DEAL: str(telegram_id)},
+            "filter": {BITRIX_FIELD_TG_ID_DEAL: str(telegram_id), "!STAGE_ID": STATUS_DUPLICATE},
             "order": {"ID": "DESC"},
             "select": DEAL_SELECT_FIELDS,
         }
-        data = await self._post("crm.deal.list", payload)
-        results = data.get("result", [])
-        return results[0] if results else None
+        while True:
+            data = await self._post("crm.deal.list", payload)
+            for deal in data.get("result", []):
+                if status_from_stage_id(deal.get("STAGE_ID")) != STATUS_DUPLICATE:
+                    return deal
+            if data.get("next") is None:
+                return None
+            payload["start"] = data["next"]
 
     async def add_deal_timeline_comment(self, deal_id: int | str, comment: str) -> None:
         """Комментарий в таймлайн сделки. ENTITY_TYPE_ID=2 — сущность 'Сделка'."""
@@ -339,7 +351,10 @@ class BitrixClient:
                 "COMMENT": comment,
             }
         }
-        await self._post("crm.timeline.comment.add", payload)
+        result = await self._post("crm.timeline.comment.add", payload)
+        comment_id = result.get("result")
+        if type(comment_id) not in (int, str) or not str(comment_id).isdigit() or int(comment_id) < 1:
+            raise BitrixError("Bitrix did not confirm the timeline comment")
 
     async def update_deal_phone(self, deal_id: str | int, phone: str) -> None:
         payload = {

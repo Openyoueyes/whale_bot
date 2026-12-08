@@ -12,6 +12,7 @@ from aiogram.types import Message
 from app.db.session import async_session_maker
 from app.integrations.bitrix.client import BitrixClient
 from app.services.bitrix_service import sync_user_with_bitrix_locked
+from app.services.bitrix_stages import STATUS_DUPLICATE, status_from_stage_id
 from app.services.locks import client_lock
 from app.services.user_service import get_or_create_tg_user
 
@@ -83,8 +84,9 @@ async def ensure_deal_id_for_private_chat(bot: Bot, message: Message) -> Optiona
                 await asyncio.sleep(_DEAL_WAIT_DELAY)
                 try:
                     deals = await bitrix.list_deals_by_lead_id(lead_id)
-                    if deals:
-                        return str(deals[0]["ID"])
+                    for deal in deals:
+                        if status_from_stage_id(deal.get("STAGE_ID")) != STATUS_DUPLICATE:
+                            return str(deal["ID"])
                 except Exception:
                     logger.warning("Не удалось получить сделки лида %s", lead_id)
 

@@ -72,6 +72,10 @@ class ThrottlingMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
+        registered_handler = data.get("handler")
+        if registered_handler and registered_handler.flags.get("preserve_incoming"):
+            return await handler(event, data)
+
         if isinstance(event, CallbackQuery):
             kind, rate = "callback", self.callback_rate_seconds
         elif isinstance(event, Message):
