@@ -32,6 +32,13 @@ BAD_STATUS_IDS: frozenset[str] = frozenset(
         STATUS_REVISION,
         STATUS_UNAVAILABLE,
         "UC_ARYLDU",
+        "UC_PCEVB7",  # Рассылка проработки Егор Мак
+        "UC_9IKY01",  # Рассылка проработки Дмитрий
+        "UC_P86WBK",  # Жду ответ рассылка Егор М
+        "UC_WOSQB5",  # Ждут ответ рассылка Дмитрий Куз
+        "UC_SZN3TY",  # СВОБОДНАЯ СТАДИЯ
+        "UC_SPXBJV",  # Проработано Егор
+        "UC_LCP6AD",  # Проработано Дмитрий
     }
 )
 
