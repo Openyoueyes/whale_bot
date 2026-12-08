@@ -38,6 +38,7 @@ DEAL_SELECT_FIELDS: List[str] = [
     "ID",
     "TITLE",
     "STAGE_ID",
+    "STAGE_SEMANTIC_ID",
     "CATEGORY_ID",
     "ASSIGNED_BY_ID",
     "CONTACT_ID",
@@ -322,7 +323,9 @@ class BitrixClient:
 
         return deals
 
-    async def find_deal_for_telegram_user(self, telegram_id: int | str) -> Dict[str, Any] | None:
+    async def find_deal_for_telegram_user(
+        self, telegram_id: int | str, *, category_id: int | None = None,
+    ) -> Dict[str, Any] | None:
         """
         Последняя сделка клиента по TG_ID.
         Возвращает сразу ASSIGNED_BY_ID и CONTACT_ID, поэтому отдельный
@@ -333,10 +336,14 @@ class BitrixClient:
             "order": {"ID": "DESC"},
             "select": DEAL_SELECT_FIELDS,
         }
+        if category_id is not None:
+            payload["filter"]["CATEGORY_ID"] = category_id
         while True:
             data = await self._post("crm.deal.list", payload)
             for deal in data.get("result", []):
-                if status_from_stage_id(deal.get("STAGE_ID")) != STATUS_DUPLICATE:
+                if status_from_stage_id(deal.get("STAGE_ID")) == STATUS_DUPLICATE:
+                    continue
+                if category_id is None or str(deal.get("CATEGORY_ID")) == str(category_id):
                     return deal
             if data.get("next") is None:
                 return None

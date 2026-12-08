@@ -9,14 +9,10 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 
 from app.bot.keyboards.robots import get_robot_list_keyboard, get_robot_detail_keyboard, get_robot_post_apply_keyboard
 from app.config import BREAKOUTGOLD_IMAGE_FILE_ID, ROBOTS_IMAGE_FILE_ID, AI_IMAGE_FILE_ID
-from app.integrations.bitrix.client import BitrixClient
-from app.services.auto_followup_service import mark_activity
 from app.services.request_service import create_product_request
-from app.services.bitrix_stage_guard import move_to_first_touch_if_needed
 
 logger = logging.getLogger(__name__)
 
-bitrix_client = BitrixClient()
 router = Router(name="client-robots")
 
 
@@ -267,16 +263,6 @@ async def robots_ai_apply(callback: CallbackQuery):
         tg_user=callback.from_user,
         source="Роботы / WT AI / Получить доступ",
     )
-    try:
-        await mark_activity(callback.from_user.id)
-    except Exception:
-        logger.warning("Не удалось отметить активность tg_id=%s", callback.from_user.id)
-
-    # Заявка — это активность: возвращаем «мёртвую» сделку в работу.
-    try:
-        await move_to_first_touch_if_needed(bitrix_client, callback.from_user.id)
-    except Exception:
-        logger.warning("Stage guard не отработал для tg_id=%s", callback.from_user.id)
 
     await safe_edit_text_or_caption(
         callback,
@@ -300,16 +286,7 @@ async def robots_breakoutgold_apply(callback: CallbackQuery):
         tg_user=callback.from_user,
         source="Роботы / WT BREAKOUTGOLD / Получить доступ",
     )
-    try:
-        await mark_activity(callback.from_user.id)
-    except Exception:
-        logger.warning("Не удалось отметить активность tg_id=%s", callback.from_user.id)
 
-    # Заявка — это активность: возвращаем «мёртвую» сделку в работу.
-    try:
-        await move_to_first_touch_if_needed(bitrix_client, callback.from_user.id)
-    except Exception:
-        logger.warning("Stage guard не отработал для tg_id=%s", callback.from_user.id)
     await safe_edit_text_or_caption(
         callback,
         text=(

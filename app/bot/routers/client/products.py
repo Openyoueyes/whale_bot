@@ -21,15 +21,11 @@ from app.bot.keyboards.products import (
     get_products_keyboard,
 )
 from app.bot.routers.client.robots import safe_callback_answer, safe_edit_text_or_caption
-from app.integrations.bitrix.client import BitrixClient
-from app.services.auto_followup_service import mark_activity
-from app.services.bitrix_stage_guard import move_to_first_touch_if_needed
 from app.services.request_service import create_product_choice_request
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="client-products")
-bitrix_client = BitrixClient()
 
 PRODUCTS_MENU_TEXT = (
     "🐋 <b>Спасибо за интерес к Whale Trade!</b>\n\n"
@@ -81,8 +77,16 @@ async def product_chosen(callback: CallbackQuery):
 
     tg_id = callback.from_user.id
 
-    # 1) Сначала отвечаем клиенту: он не должен ждать похода в Bitrix.
-    #    Клавиатуру убираем, чтобы нельзя было нажать второй раз.
+    try:
+        await create_product_choice_request(
+            bot=callback.bot,
+            tg_user=callback.from_user,
+            product_name=product.name,
+            source=f"Telegram-канал / Выбор продукта: {product.name}",
+        )
+    except Exception:
+        logger.exception("Не удалось оформить заявку на продукт tg_id=%s", tg_id)
+
     await safe_edit_text_or_caption(
         callback,
         text=_confirmation_text(product.name),
@@ -96,25 +100,3 @@ async def product_chosen(callback: CallbackQuery):
         )
     except Exception:
         logger.warning("Не удалось показать главное меню tg_id=%s", tg_id)
-
-    # 2) Выбор продукта — активность: авто-прозвон такому клиенту не нужен.
-    try:
-        await mark_activity(tg_id)
-    except Exception:
-        logger.warning("Не удалось отметить активность tg_id=%s", tg_id)
-
-    try:
-        await move_to_first_touch_if_needed(bitrix_client, tg_id)
-    except Exception:
-        logger.warning("Stage guard не отработал для tg_id=%s", tg_id)
-
-    # 3) Заявка в CRM + уведомление менеджерам.
-    try:
-        await create_product_choice_request(
-            bot=callback.bot,
-            tg_user=callback.from_user,
-            product_name=product.name,
-            source=f"Telegram-канал / Выбор продукта: {product.name}",
-        )
-    except Exception:
-        logger.exception("Не удалось оформить заявку на продукт tg_id=%s", tg_id)

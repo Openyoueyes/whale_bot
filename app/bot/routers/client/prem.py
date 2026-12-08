@@ -1,8 +1,6 @@
 # app/bot/routers/client/prem.py
 from __future__ import annotations
 
-import logging
-
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, CallbackQuery, InputMediaPhoto
@@ -10,15 +8,9 @@ from aiogram.types import Message, CallbackQuery, InputMediaPhoto
 from app.bot.keyboards.prem import get_prem_list_keyboard, get_prem_post_apply_keyboard
 from app.bot.routers.client.robots import safe_edit_text_or_caption, safe_callback_answer
 from app.config import PREM_IMAGE_FILE_ID
-from app.integrations.bitrix.client import BitrixClient
-from app.services.auto_followup_service import mark_activity
-from app.services.bitrix_stage_guard import move_to_first_touch_if_needed
 from app.services.request_service import create_prem_request
 
-logger = logging.getLogger(__name__)
-
 router = Router(name="client-prem")
-bitrix_client = BitrixClient()
 
 PREM_LIST_TEXT = (
     "🔥 <b>WhaleTrade Premium — система профессиональной торговли на Forex</b>\n\n"
@@ -65,16 +57,6 @@ async def prem_apply(callback: CallbackQuery):
         source="Премиум / Заявка / Кнопка в боте",
     )
 
-    try:
-        await mark_activity(callback.from_user.id)
-    except Exception:
-        logger.warning("Не удалось отметить активность tg_id=%s", callback.from_user.id)
-
-    # Заявка — это активность: возвращаем «мёртвую» сделку в работу.
-    try:
-        await move_to_first_touch_if_needed(bitrix_client, callback.from_user.id)
-    except Exception:
-        logger.warning("Stage guard не отработал для tg_id=%s", callback.from_user.id)
 
     await safe_edit_text_or_caption(
         callback,

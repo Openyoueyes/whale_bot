@@ -4,7 +4,7 @@ from __future__ import annotations
 from aiogram import Bot
 
 from app.bot.keyboards.dialog import reply_to_client_kb
-from app.services.bitrix_presenter import load_deal_card
+from app.services.bitrix_presenter import DealCard, load_deal_card
 from app.services.notify_service import notify_managers
 
 
@@ -45,8 +45,8 @@ async def send_quiz_choice_notification(
     username: str | None,
     full_name: str,
     choice_text: str,
+    card: DealCard,
 ) -> None:
-    card = await load_deal_card(tg_id)
 
     text = (
         "🎯 <b>Клиент выбрал направление</b>\n"

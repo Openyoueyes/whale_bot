@@ -19,11 +19,13 @@ from app.bot.keyboards.quiz import (
     get_quiz_choice_inline_kb,
 )
 from app.integrations.bitrix.client import BitrixClient
+from app.services.bitrix_presenter import comment_safe
 from app.services.bitrix_stage_guard import move_to_first_touch_if_needed
 from app.services.quiz_notify_service import (
     send_quiz_result_notification,
     send_quiz_choice_notification,
 )
+from app.services.request_service import register_product_request
 from app.services.user_service import get_or_create_tg_user  # ✅ твоя функция
 
 logger = logging.getLogger(__name__)
@@ -474,22 +476,8 @@ async def quiz_choice(callback: CallbackQuery):
     }
     choice_text = choice_map.get(choice, choice)
 
-    # Bitrix stage guard
-    try:
-        await move_to_first_touch_if_needed(bitrix=bitrix_client, tg_id=tg_id)
-    except Exception:
-        pass
-
-    # Bitrix comment (1 раз)
-    try:
-        deal = await bitrix_client.find_deal_for_telegram_user(tg_id)
-        if deal:
-            await bitrix_client.add_deal_timeline_comment(
-                deal["ID"],
-                f"✅ <b>Клиент выбрал направление:</b> {choice_text}",
-            )
-    except Exception:
-        logger.exception("bitrix choice comment failed tg_id=%s", tg_id)
+    card = await register_product_request(tg_id)
+    await comment_safe(card.deal_id, f"✅ <b>Клиент выбрал направление:</b> {choice_text}")
 
     # notify admins/group (1 раз)
     try:
@@ -499,6 +487,7 @@ async def quiz_choice(callback: CallbackQuery):
             username=callback.from_user.username,
             full_name=callback.from_user.full_name,
             choice_text=choice_text,
+            card=card,
         )
     except Exception:
         logger.exception("send_quiz_choice_notification failed tg_id=%s", tg_id)

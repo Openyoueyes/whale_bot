@@ -27,6 +27,7 @@ from app.config import BITRIX_FIELD_TG_ID_DEAL
 from app.db.models import AutoFollowupState, TGUser
 from app.db.session import async_session_maker
 from app.integrations.bitrix.client import BitrixClient
+from app.services.bitrix_stage_guard import set_deal_stage_if_current
 from app.services.message_formatters import truncate_for_bitrix
 from app.services.bitrix_stages import (
     STATUS_AFTER_FIRST_PING,
@@ -256,20 +257,29 @@ async def _comment_and_move(
     deal_id: str,
     category_id: int | None,
     *,
+    tg_id: int,
+    expected_status_id: str,
     status_id: str,
     comment: str,
 ) -> None:
     try:
-        await bitrix.add_deal_timeline_comment(deal_id, comment)
-    except Exception:
-        logger.warning("Не удалось записать комментарий в сделку %s", deal_id)
-
-    try:
-        await bitrix.set_deal_stage(
-            deal_id=deal_id, stage_id=build_stage_id(category_id, status_id)
+        moved = await set_deal_stage_if_current(
+            bitrix,
+            tg_id=tg_id,
+            deal_id=deal_id,
+            expected_stage_id=build_stage_id(category_id, expected_status_id),
+            target_stage_id=build_stage_id(category_id, status_id),
         )
     except Exception:
         logger.warning("Не удалось сменить стадию сделки %s", deal_id)
+        return
+    if not moved:
+        return
+
+    try:
+        await bitrix.add_deal_timeline_comment(deal_id, comment)
+    except Exception:
+        logger.warning("Не удалось записать комментарий в сделку %s", deal_id)
 
 
 async def _list_all_deals_by_status(status_id: str) -> List[Dict[str, Any]]:
@@ -342,6 +352,8 @@ async def _send_autoping(
         await _comment_and_move(
             deal_id,
             category_id,
+            tg_id=tg_id,
+            expected_status_id=STATUS_INCOMING if ordinal == 1 else STATUS_AFTER_FIRST_PING,
             status_id=STATUS_REVISION,
             comment=(
                 f"❗ Авто-сообщение #{ordinal} не доставлено (blocked/forbidden). "
@@ -352,6 +364,8 @@ async def _send_autoping(
         await _comment_and_move(
             deal_id,
             category_id,
+            tg_id=tg_id,
+            expected_status_id=STATUS_INCOMING if ordinal == 1 else STATUS_AFTER_FIRST_PING,
             status_id=STATUS_REVISION,
             comment=(
                 f"❗ Авто-сообщение #{ordinal} не доставлено (bad request: {e}). "
@@ -418,6 +432,8 @@ async def _process_first_ping(bot: Bot, deal: Dict[str, Any]) -> None:
     await _comment_and_move(
         deal_id,
         category_id,
+        tg_id=tg_id,
+        expected_status_id=STATUS_INCOMING,
         status_id=STATUS_AFTER_FIRST_PING,
         comment=_format_autoping_bitrix_comment(
             title="✅ Авто-сообщение #1 отправлено (нет активности после /start).",
@@ -494,6 +510,8 @@ async def _process_autolose(deal: Dict[str, Any]) -> None:
     await _comment_and_move(
         str(deal.get("ID")),
         deal.get("CATEGORY_ID"),
+        tg_id=tg_id,
+        expected_status_id=STATUS_AFTER_FIRST_PING,
         status_id=STATUS_REVISION,
         comment="⛔ Нет ответа сутки после авто-сообщения #2. Переведено в ревизию.",
     )

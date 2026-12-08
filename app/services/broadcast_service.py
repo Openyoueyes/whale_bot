@@ -25,6 +25,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.config import BITRIX_FIELD_TG_ID_DEAL, BROADCAST_DELAY_SECONDS
 from app.integrations.bitrix.client import BitrixClient
+from app.services.bitrix_stage_guard import set_deal_stage_if_current
 from app.services.bitrix_stages import (
     STATUS_DUPLICATE, STATUS_UNAVAILABLE, stage_id_for_deal, status_from_stage_id,
 )
@@ -85,14 +86,22 @@ async def collect_recipients(
     return recipients
 
 
-async def _move_deal_to_blocked_stage(deal: Dict[str, Any]) -> None:
+async def _move_deal_to_blocked_stage(tg_id: int, deal: Dict[str, Any]) -> None:
     """Клиент заблокировал бота — уводим сделку в стадию недоставки."""
     deal_id = deal.get("ID")
     if not deal_id:
         return
 
     try:
-        await bitrix_client.set_deal_stage(deal_id, stage_id_for_deal(deal, STATUS_UNAVAILABLE))
+        moved = await set_deal_stage_if_current(
+            bitrix_client,
+            tg_id=tg_id,
+            deal_id=deal_id,
+            expected_stage_id=deal.get("STAGE_ID"),
+            target_stage_id=stage_id_for_deal(deal, STATUS_UNAVAILABLE),
+        )
+        if not moved:
+            return
     except Exception:
         logger.warning("Не удалось перевести сделку %s в стадию недоставки", deal_id)
         return
@@ -223,12 +232,12 @@ async def _send_one(bot, tg_id, deal, source, mode, name):
                 continue
             return "failed", None, "TelegramRetryAfter"
         except TelegramForbiddenError:
-            await _move_deal_to_blocked_stage(deal)
+            await _move_deal_to_blocked_stage(tg_id, deal)
             return "failed", None, "TelegramForbiddenError"
         except TelegramBadRequest as error:
             reason = str(error).lower()
             if "chat not found" in reason or "user is deactivated" in reason:
-                await _move_deal_to_blocked_stage(deal)
+                await _move_deal_to_blocked_stage(tg_id, deal)
             return "failed", None, "TelegramBadRequest"
         except (TelegramNetworkError, TimeoutError) as error:
             # При неизвестном результате повтор может отправить вторую копию.
