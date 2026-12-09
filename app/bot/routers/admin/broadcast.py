@@ -15,6 +15,7 @@ from aiogram.types import (
 )
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.fsm.context import FSMContext
+from aiogram.utils.serialization import deserialize_telegram_object_to_python
 
 from app.bot.keyboards.common import cancel_inline_kb
 from app.config import BROADCAST_ADMIN_IDS, BROADCAST_MANAGER_MAP
@@ -386,6 +387,13 @@ async def handle_broadcast_message(message: Message, state: FSMContext):
             await message.answer("В выбранном охвате нет получателей.")
             return
 
+        try:
+            draft = deserialize_telegram_object_to_python(message)
+        except Exception as error:
+            logger.warning("Не удалось подготовить черновик рассылки: %s", type(error).__name__)
+            await message.answer("Не удалось подготовить сообщение. Попробуйте отправить исходник ещё раз.")
+            return
+
         mode = data.get("quiz_button_mode")
         try:
             await deliver_broadcast_message(message.bot, admin_id, message, mode, name="трейдер")
@@ -396,7 +404,7 @@ async def handle_broadcast_message(message: Message, state: FSMContext):
 
         nonce = token_urlsafe(8)
         await state.update_data(
-            draft=message.model_dump(mode="json", exclude_none=True),
+            draft=draft,
             nonce=nonce,
             preview_count=len(recipients),
         )
@@ -410,7 +418,8 @@ async def handle_broadcast_message(message: Message, state: FSMContext):
         text_status = "Без текста или подписи" if not (message.text or message.caption) else "Текст или подпись присутствует"
         await message.answer(
             f"Выше предпросмотр рассылки.\n{audience} · {scope}\n"
-            f"Получателей: {len(recipients)}. {message_type_label(message)}. {text_status}.",
+            f"Получателей: {len(recipients)}. {message_type_label(message)}. {text_status}.\n\n"
+            "Рассылка начнётся после подтверждения.",
             parse_mode=None, reply_markup=_confirm_keyboard(nonce),
         )
 

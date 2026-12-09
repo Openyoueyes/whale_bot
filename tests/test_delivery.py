@@ -198,7 +198,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         dispatcher = Dispatcher()
         setup_routers(dispatcher)
         recipients = {2001: {"ID": "28410"}}
-        text = "Привет, это Дмитрий 👋\nКлиент должен увидеть этот текст."
+        text = "Привет, это Дмитрий 👋\nПодробнее https://example.com/whale"
         update_id = 100
 
         async def telegram_api(_bot, method, **kwargs):
@@ -214,7 +214,10 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         async def send_message(message_text):
             nonlocal update_id
             update_id += 1
-            kwargs = {"entities": [{"type": "bot_command", "offset": 0, "length": len(message_text)}]} if message_text.startswith("/") else {}
+            if message_text.startswith("/"):
+                kwargs = {"entities": [{"type": "bot_command", "offset": 0, "length": len(message_text)}]}
+            else:
+                kwargs = {"link_preview_options": {"url": "https://example.com/whale"}}
             await dispatcher.feed_update(
                 bot, Update(update_id=update_id, message=make_message(message_id=update_id, text=message_text, **kwargs)),
             )
@@ -245,6 +248,11 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 nonce = (await state.get_data())["nonce"]
                 self.assertEqual(await state.get_state(), broadcast.BroadcastStates.confirming.state)
                 crm.assert_not_awaited()
+                self.assertFalse(any(
+                    request.args[1].chat_id == 2001
+                    for request in telegram.await_args_list
+                    if isinstance(request.args[1], SendMessage)
+                ))
                 await asyncio.gather(click(f"broadcast_confirm:{nonce}"), click(f"broadcast_confirm:{nonce}"))
                 self.assertEqual([
                     request.args[1].text for request in telegram.await_args_list
