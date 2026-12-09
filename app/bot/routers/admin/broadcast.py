@@ -478,6 +478,7 @@ async def confirm_broadcast(callback: CallbackQuery, state: FSMContext):
         await send_message_broadcast(
             callback.bot, recipients, run_id=run_id, source=source,
             body=body, quiz_button_mode=data.get("quiz_button_mode"),
+            source_stage_id=data.get("stage_id") if data["scope"] == BroadcastScope.STAGE.value else None,
         )
         await _show_status(callback.message, admin_id, run_id)
     except Exception as error:

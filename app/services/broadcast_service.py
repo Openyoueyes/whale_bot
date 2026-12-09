@@ -27,7 +27,7 @@ from app.config import BITRIX_FIELD_TG_ID_DEAL, BROADCAST_DELAY_SECONDS
 from app.integrations.bitrix.client import BitrixClient
 from app.services.bitrix_stage_guard import set_deal_stage_if_current
 from app.services.bitrix_stages import (
-    STATUS_DUPLICATE, STATUS_UNAVAILABLE, stage_id_for_deal, status_from_stage_id,
+    STATUS_DUPLICATE, STATUS_REVISION, STATUS_UNAVAILABLE, stage_id_for_deal, status_from_stage_id,
 )
 from app.services.broadcast_history import finish_run, record_delivery
 
@@ -254,7 +254,9 @@ async def send_message_broadcast(
     source: Message,
     body: str,
     quiz_button_mode: QuizButtonMode = None,
+    source_stage_id: str | None = None,
 ) -> None:
+    recheck_unavailable = status_from_stage_id(source_stage_id) == STATUS_UNAVAILABLE
     for tg_id, deal in recipients.items():
         name = None
         if "{name}" in (source.text or source.caption or ""):
@@ -266,6 +268,21 @@ async def send_message_broadcast(
             crm_status="pending" if status == "accepted" else None,
         )
         if status == "accepted":
+            stage_note = ""
+            previous_stage = deal.get("STAGE_ID")
+            if recheck_unavailable and status_from_stage_id(previous_stage) == STATUS_UNAVAILABLE:
+                try:
+                    moved = await set_deal_stage_if_current(
+                        bitrix_client,
+                        tg_id=tg_id,
+                        deal_id=deal["ID"],
+                        expected_stage_id=previous_stage,
+                        target_stage_id=stage_id_for_deal(deal, STATUS_REVISION),
+                    )
+                    if moved:
+                        stage_note = "Сделка переведена в «Не отвечает».\n"
+                except Exception:
+                    logger.warning("Рассылка %s: не удалось перевести сделку %s в «Не отвечает»", run_id, deal["ID"])
             actual_body = body.replace("{name}", name) if name is not None else body
             chunks = [actual_body[i:i + 3100] for i in range(0, len(actual_body), 3100)]
             crm_status = "saved"
@@ -274,7 +291,7 @@ async def send_message_broadcast(
                     await bitrix_client.add_deal_timeline_comment(
                         deal["ID"],
                         f"📢 Групповая рассылка из Telegram бота №{run_id} ({index}/{len(chunks)})\n"
-                        f"Telegram принял сообщение №{message_id}\n\n"
+                        f"Telegram принял сообщение №{message_id}\n{stage_note}\n"
                         f"Текст/содержимое рассылки:\n{chunk}",
                     )
             except Exception:
